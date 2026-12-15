@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
 - **Processlist mode:** `--processlist --time SECS` lists every statement that ran for at least SECS seconds, from the processlist samples only. One entry per thread and SQL text, at the longest time seen, with how many times the thread ran it, user, host, database, state, first and last seen, rows examined (Percona Server) and whether it was still running when the capture ended; then the entries grouped by statement shape. `--query-chars N` sets where long SQL is cut (default 1000, 0 = all). Options also accept `--opt=value`.
