@@ -49,11 +49,29 @@ A capture from the test lab that recreates a common incident on Percona Server
 index on `event_id`, so each one scans and locks the whole table; INSERTs wait
 behind their gap locks; one transaction keeps its locks while it sleeps; an
 `ALTER TABLE` waits behind an open transaction; two sessions deadlock. Excerpt
-of the incident sections; the full report, including the configuration
+of the ranked summary and the incident sections; the full report, including the configuration
 suggestions, is in [docs/example-output.txt](docs/example-output.txt).
 
 ```text
 $ pt-stalk-suggest /var/lib/pt-stalk
+...
+What stands out
+----------------------------------------------------------------------------------------------------
+  HIGH    Transactions wait for row locks  (see Transactions and locks)
+          up to 38 waiting at once; none finished during the capture (Innodb_row_lock_*)
+  HIGH    A statement locks far more rows than it changes  (see Transactions and locks)
+          thread 18: 304.1k rows locked, 0 modified (INNODB_TRX). A scan in a locking statement
+          locks every row it reads; usually a missing index on its WHERE columns
+  HIGH    Sessions wait for a table-level lock  (see Sessions and queries)
+          up to 2 sessions at once in "Waiting for table metadata lock", the longest for 32 s
+  HIGH    Running threads pile up  (see Sessions and queries)
+          Threads_running avg 45.96, max 47 on 22 CPUs
+
+  Checked and normal: the 295.2k rows/s read by scans are not in InnoDB tables (Innodb_rows_read
+                      46.12/s: temporary or performance_schema tables); CPU 40.3% busy; disk not
+                      the bottleneck (%util avg 3.3%); no swapping; redo log far from its flushing
+                      limits (0.005%).
+
 ...
 Sessions and queries (processlist)
 ----------------------------------------------------------------------------------------------------
@@ -163,6 +181,8 @@ Transactions and locks
 | Processlist mode | `--processlist --time SECS`: every statement that ran that long, one entry per thread and SQL text at its longest time, how many times the thread ran it, rows examined, whether it was still running when the capture ended; then the same list grouped by statement shape |
 | Sessions and queries | from the processlist: what sessions were doing (explained), table-level lock waits, long-running statements, the same statement from many sessions (jobs), busiest tables, clients |
 | Transactions and locks | oldest transactions, statements that lock far more rows than they change (missing index), what waiters wait for, metadata locks, who blocks whom, latest deadlock, latch waits, lock-wait timeouts |
+| What stands out | one ranked list at the top: row lock waits, statements locking far more rows than they change, table-level lock waits, table scans, query loops, CPU, disk, swapping, running-thread pile-ups, redo flushing, purge, latches; what was checked and found normal; "nothing stands out" when the capture is quiet |
+| Old statistics | `innodb_stats_auto_recalc = OFF` with table scans or a query loop: a "Likely cause" section with evidence (dump restore pattern, ANALYZE during the capture, slow log blind spot), what to check and how to fix |
 | Findings | the incident's likely causes first, then joins without indexes, full scans, history list length, swapping, aborted clients, thread pile-ups |
 
 Rules are version-aware for 5.7, 8.0 and 8.4. Every formula, threshold and
@@ -172,6 +192,11 @@ default was checked against the Percona Server source of each series; see
 ## Reading the output
 
 - **Source / Server**: captures used, version, uptime, CPUs, RAM, swap, data disk.
+- **What stands out**: the problems seen in the capture, highest impact first,
+  each pointing to the section with the details; then what was checked and
+  found normal.
+- **Likely cause** (only when it applies): a probable cause with its
+  evidence, what to check, and the fix.
 - **Memory budget**: RAM minus OS reserve and other processes, against what
   mysqld is configured to use (expected and worst case) and actually uses (RSS).
 - **Summary**: one line per parameter, sorted CHANGE, REVIEW, INFO, OK.

@@ -5,11 +5,22 @@
 rule_findings() {
     local x y
 
+    # pt-stalk's own queries make a few full joins per second (measured on idle
+    # lab servers): only the excess is the application's
+    local base=$PTSTALK_FULL_JOIN_80; [[ $MYSQL_SERIES == 5.7 ]] && base=$PTSTALK_FULL_JOIN_57
     x=$(sn Select_full_join win)
-    is "$x >= 1" && finding "Joins without a usable index: Select_full_join $(human_num "$x")/s. Find them in the slow log / performance_schema digests (SUM_SELECT_FULL_JOIN)."
+    is "$x >= $base + 1" && finding "Joins without a usable index: Select_full_join $(human_num "$x")/s, of which pt-stalk's own queries make about $base/s. Find them in performance_schema statement digests (SUM_SELECT_FULL_JOIN) and EXPLAIN them: the index may exist and not be used."
 
     x=$(sn Handler_read_rnd_next win); y=$(sn Select_scan win)
-    is "$x >= 100000" && finding "Full table scans: Handler_read_rnd_next $(human_num "$x") rows/s, Select_scan $(human_num "$y")/s. Indexing these queries reduces buffer pool churn and CPU."
+    if ((SCAN_FIRES)) || is "$x >= 100000"; then
+        local where="Innodb_rows_read $(human_num "$SCAN_ROWS_READ")/s, so the scanned rows are in InnoDB tables"
+        ((SCAN_INNODB)) || where="Innodb_rows_read only $(human_num "$SCAN_ROWS_READ")/s, so most scanned rows are not in InnoDB tables: internal temporary tables or performance_schema (pt-stalk's own data_locks dump reads one row per lock)"
+        local advice="EXPLAIN the statements first: type=ALL with an index in possible_keys means the index exists and was not used (often old statistics); none listed means an index is missing."
+        ((SCAN_INNODB)) || advice="These are probably not application tables: performance_schema statement digests (SUM_NO_INDEX_USED, SUM_ROWS_EXAMINED) show whether any application statement scans."
+        finding "Full table scans: Handler_read_rnd_next $(human_num "$x") rows/s, $SCAN_SHARE_TXT of row reads, Select_scan $(human_num "$y")/s; $where. $advice"
+    fi
+    ((${AN_FOUND:-0})) && finding "$(analyze_text)"
+    ((${LOOP_FOUND:-0})) && ! stats_auto_recalc_off && finding "$(loop_evidence). See Sessions and queries."
 
     x=$(sd Innodb_row_lock_waits)
     if is "$x > 0"; then

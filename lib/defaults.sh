@@ -30,6 +30,7 @@ declare -gA DEFAULTS_57=(
     [innodb_open_files]=auto              # ha_innodb.cc:4706
     [max_prepared_stmt_count]=16382       # sys_vars.cc:2629
     [innodb_thread_concurrency]=0         # ha_innodb.cc:22450
+    [innodb_stats_auto_recalc]=ON         # ha_innodb.cc:22018
 )
 declare -gA DEFAULTS_80=(
     [innodb_buffer_pool_size]=128M        # srv0srv.cc:443
@@ -52,6 +53,7 @@ declare -gA DEFAULTS_80=(
     [innodb_open_files]=auto              # ha_innodb.cc:5335
     [max_prepared_stmt_count]=16382       # sys_vars.cc:3225
     [innodb_thread_concurrency]=0         # ha_innodb.cc:23888
+    [innodb_stats_auto_recalc]=ON         # ha_innodb.cc:23224
 )
 declare -gA DEFAULTS_84=(
     [innodb_buffer_pool_size]=128M        # srv0srv.cc:452
@@ -74,6 +76,7 @@ declare -gA DEFAULTS_84=(
     [innodb_open_files]=auto              # ha_innodb.cc:5250
     [max_prepared_stmt_count]=16382       # sys_vars.cc:3068
     [innodb_thread_concurrency]=0         # ha_innodb.cc:24054
+    [innodb_stats_auto_recalc]=ON         # ha_innodb.cc:23396
 )
 
 # Values the server derives at startup, for this server's other settings

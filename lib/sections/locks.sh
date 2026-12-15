@@ -91,6 +91,21 @@ parse_innodb_trx() {
     fi
 }
 
+# $WORK/innodb_trx.tsv for the captures in use, parsed once, and CLOCK_OFF.
+# False when there are no transactions.
+innodb_trx_tsv() {
+    local tsv=$WORK/innodb_trx.tsv
+    if [[ ! -e $tsv ]]; then
+        local -a trxf
+        mapfile -t trxf < <(sampled_files transactions)
+        : >"$tsv"
+        ((${#trxf[@]})) && parse_innodb_trx "${trxf[@]}" >"$tsv"
+        CLOCK_OFF=0 CLOCK_HOW=""
+        [[ -s $tsv ]] && clock_offset "${trxf[0]}" "$tsv"
+    fi
+    [[ -s $tsv ]]
+}
+
 # What a thread was doing at its last processlist sample: "state: statement"
 thread_doing() {
     local f=$WORK/processlist.tsv
@@ -133,10 +148,7 @@ render_locks_section() {
     ((big_mb > 500)) && caveat "The transactions files are ${big_mb} MB: pt-stalk dumped every row of performance_schema.data_locks each second. Such dumps take longer than a second, so samples overlap (counts here are de-duplicated per sample) and they add load to an already busy server. With millions of row locks, --skip-collection=lock-waits removes the slowest query; adding transactions also avoids the data_locks dump but loses INNODB_TRX (InnoDB status still lists the transactions)."
 
     local tsv=$WORK/innodb_trx.tsv
-    : >"$tsv"
-    ((${#trxf[@]})) && parse_innodb_trx "${trxf[@]}" >"$tsv"
-    CLOCK_OFF=0 CLOCK_HOW=""
-    [[ -s $tsv ]] && clock_offset "${trxf[0]}" "$tsv"
+    innodb_trx_tsv
 
     if [[ -s $tsv ]]; then
         # ---- how many open / waiting at once

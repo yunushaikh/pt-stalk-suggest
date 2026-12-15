@@ -121,6 +121,7 @@ rule_io_capacity
 rule_lru_scan_depth
 rule_thread_concurrency
 rule_durability
+rule_stats_auto_recalc
 rule_thread_cache
 rule_table_open_cache
 rule_table_definition_cache
@@ -162,6 +163,8 @@ fi
 kv "Data disk" "${HOST[disk]:-n/a} (${HOST[data_mount]:-?})  w/s avg ${HOST[disk_w_avg]:-n/a}, %util avg ${HOST[disk_util_avg]:-n/a} max ${HOST[disk_util_max]:-n/a}"
 kv "Threads_running" "avg $(human_num "$(s Threads_running avg)"), max $(s Threads_running max)"
 
+render_standouts
+render_likely_cause
 render_memory_budget
 render_disk_section
 render_sessions_section

@@ -24,7 +24,7 @@ Disk and I/O
   Data fsyncs        167/s avg, 205/s peak  (Innodb_data_fsyncs)
   Pending I/O (max)  reads 1, writes 1, fsyncs 2, redo fsyncs 2
 
-  Verdict            The data disk is not the bottleneck: %util max 23.0, read latency 0.05 ms, queue up to 1.3.
+  Verdict            The data disk is not the bottleneck: %util avg 19.5 (max 23.0), read latency 0.24 ms.
 
   Files  <capture>-{iostat, vmstat, mpstat, df, mysqladmin} for capture 2026_10_15_09_45_41
 
@@ -60,6 +60,7 @@ Summary
   innodb_log_buffer_size                1M         keep                  OK      High  
   innodb_thread_concurrency             0          keep                  OK      Medium
   durability (flush_log/sync_binlog)    1 / 1      keep                  OK      High  
+  innodb_stats_auto_recalc              ON         keep                  OK      High  
   table_definition_cache                400        keep                  OK      High  
   open_files_limit                      5000       keep                  OK      High  
   max_prepared_stmt_count               16382      keep                  OK      High  
@@ -81,6 +82,7 @@ Details (evidence and formulas)
   [OK] innodb_log_buffer_size   1M -> keep   (confidence: High)
   [OK] innodb_thread_concurrency   0 -> keep   (confidence: Medium)
   [OK] durability (flush_log/sync_binlog)   1 / 1 -> keep   (confidence: High)
+  [OK] innodb_stats_auto_recalc   ON -> keep   (confidence: High)
   [OK] table_definition_cache   400 -> keep   (confidence: High)
   [OK] open_files_limit   5000 -> keep   (confidence: High)
   [OK] max_prepared_stmt_count   16382 -> keep   (confidence: High)
@@ -89,10 +91,10 @@ Details (evidence and formulas)
   [OK] key_buffer_size   8M -> keep   (confidence: High)
 Other findings (not fixed by configuration)
 ----------------------------------------------------------------------------------------------------
-  * Joins without a usable index: Select_full_join 10/s. Find them in the slow log / 
-    performance_schema digests (SUM_SELECT_FULL_JOIN).
-  * Full table scans: Handler_read_rnd_next 408.7k rows/s, Select_scan 14.05/s. Indexing these 
-    queries reduces buffer pool churn and CPU.
+  * Full table scans: Handler_read_rnd_next 408.7k rows/s, 50.5% of row reads, Select_scan 14.05/s; 
+    Innodb_rows_read 803.1k/s, so the scanned rows are in InnoDB tables. EXPLAIN the statements 
+    first: type=ALL with an index in possible_keys means the index exists and was not used (often 
+    old statistics); none listed means an index is missing.
 
 Caveats
 ----------------------------------------------------------------------------------------------------

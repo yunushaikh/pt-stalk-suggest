@@ -19,6 +19,23 @@ Server
   Data disk          dm-0 (/)  w/s avg 208.2, %util avg 3.3 max 7.4
   Threads_running    avg 45.96, max 47
 
+What stands out
+----------------------------------------------------------------------------------------------------
+  HIGH    Transactions wait for row locks  (see Transactions and locks)
+          up to 38 waiting at once; none finished during the capture (Innodb_row_lock_*)
+  HIGH    A statement locks far more rows than it changes  (see Transactions and locks)
+          thread 18: 304.1k rows locked, 0 modified (INNODB_TRX). A scan in a locking statement
+          locks every row it reads; usually a missing index on its WHERE columns
+  HIGH    Sessions wait for a table-level lock  (see Sessions and queries)
+          up to 2 sessions at once in "Waiting for table metadata lock", the longest for 32 s
+  HIGH    Running threads pile up  (see Sessions and queries)
+          Threads_running avg 45.96, max 47 on 22 CPUs
+
+  Checked and normal: the 295.2k rows/s read by scans are not in InnoDB tables (Innodb_rows_read
+                      46.12/s: temporary or performance_schema tables); CPU 40.3% busy; disk not
+                      the bottleneck (%util avg 3.3%); no swapping; redo log far from its flushing
+                      limits (0.005%).
+
 Memory budget
 ----------------------------------------------------------------------------------------------------
   RAM                91.5G
@@ -60,7 +77,7 @@ Disk and I/O
   Data fsyncs        1.50/s avg, 8/s peak  (Innodb_data_fsyncs)
   Pending I/O (max)  reads 0, writes 0, fsyncs 0, redo fsyncs 0
 
-  Verdict            The data disk is not the bottleneck: %util max 7.4, read latency 1.19 ms, queue up to 3.5.
+  Verdict            The data disk is not the bottleneck: %util avg 3.3 (max 7.4), read latency 2.88 ms. InnoDB read 0.08 pages/s from disk (Innodb_buffer_pool_reads): reads were served from memory.
 
   Files  <capture>-{iostat, vmstat, mpstat, df, mysqladmin} for capture 2026_10_24_09_05_33
 
@@ -242,6 +259,7 @@ Summary
   innodb_io_capacity / _max           10000 / 20000  keep       OK      Medium
   innodb_lru_scan_depth               1024           keep       OK      High
   durability (flush_log/sync_binlog)  1 / 1          keep       OK      High
+  innodb_stats_auto_recalc            ON             keep       OK      High
   table_definition_cache              2000           keep       OK      High
   open_files_limit                    8310           keep       OK      High
   innodb_open_files                   4000           keep       OK      High
@@ -319,10 +337,11 @@ Other findings (not fixed by configuration)
     (now: select sleep(40)): it blocks writers until it commits. See Transactions and locks.
   * Metadata lock wait: 2 session(s) could not use a table because of a table-level lock (for
     example an ALTER TABLE waiting behind an open transaction). See Transactions and locks.
-  * Joins without a usable index: Select_full_join 2/s. Find them in the slow log /
-    performance_schema digests (SUM_SELECT_FULL_JOIN).
-  * Full table scans: Handler_read_rnd_next 295.2k rows/s, Select_scan 14.75/s. Indexing these
-    queries reduces buffer pool churn and CPU.
+  * Full table scans: Handler_read_rnd_next 295.2k rows/s, 93.4% of row reads, Select_scan 14.75/s;
+    Innodb_rows_read only 46.12/s, so most scanned rows are not in InnoDB tables: internal
+    temporary tables or performance_schema (pt-stalk's own data_locks dump reads one row per lock).
+    These are probably not application tables: performance_schema statement digests
+    (SUM_NO_INDEX_USED, SUM_ROWS_EXAMINED) show whether any application statement scans.
 
 Caveats
 ----------------------------------------------------------------------------------------------------

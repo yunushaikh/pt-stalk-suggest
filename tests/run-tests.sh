@@ -69,7 +69,7 @@ for fx in "$here"/fixtures/*.tar.gz; do
     # The summary table plus the status line of every detail block
     # The I/O, sessions and locks sections, the summary table, the status line
     # of every detail block, findings and caveats
-    got=$(printf '%s\n' "$out" | sed -n '/^Disk and I\/O/,/^Details/p;/^  \[[A-Z]*\] /p;/^Other findings/,$p')
+    got=$(printf '%s\n' "$out" | sed -n '/^Disk and I\/O/,/^Details/p;/^  \[[A-Z]*\] /p;/^\(Other findings\|Caveats\)/,$p')
     if ((update)); then
         printf '%s\n' "$got" >"$here/expected/$name.txt"; ok "$name (updated)"
     elif diff -u "$here/expected/$name.txt" <(printf '%s\n' "$got") >"$tmp/diff"; then
@@ -133,6 +133,103 @@ has "metadata lock: SELECT queued behind the ALTER" 'waits +thread 60 .*select \
 has "processlist metadata-lock state" 'Waiting for table metadata lock'
 has "deadlock time placed relative to the capture" 'Latest deadlock +2026-10-24 03:35:30 \(5 s before the first capture\) on `lab`.`acct`'
 has "waits on PRIMARY explained" 'Waits on index PRIMARY'
+
+echo "old InnoDB statistics (made-up counters on the ps84-idle fixture)"
+set_var() {   # dir name value
+    local f
+    for f in "$1"/*-variables; do
+        awk -F'\t' -v n="$2" -v v="$3" 'BEGIN { OFS = "\t" } $1 == n { $2 = v } 1' "$f" >"$f.new" && mv "$f.new" "$f"
+    done
+}
+set_status() {   # dir variable awk-expression-of-k (k = sample number in the file)
+    local f
+    for f in "$1"/*-mysqladmin; do
+        awk -F'|' -v var="$2" 'BEGIN { OFS = "|" } /Variable_name/ { k++ } $2 ~ ("^ " var " ") { $3 = sprintf(" %-20d", '"$3"') } 1' "$f" >"$f.new" && mv "$f.new" "$f"
+    done
+}
+set_util() {   # dir device awk-expression-of-k (k = iostat block number)
+    local f
+    for f in "$1"/*-iostat; do
+        awk -v dev="$2" '/^Device/ { k++ } $1 == dev { $NF = sprintf("%.2f", '"$3"') } 1' "$f" >"$f.new" && mv "$f.new" "$f"
+    done
+}
+add_loop() {   # dir: one connection running the same SELECT with a new value every second
+    local m
+    for m in "$1"/*-meminfo; do
+        awk '/^TS / { i++; print; printf "*************************** 1. row ***************************\n           Id: 77\n         User: app\n         Host: 10.0.0.9:5000\n           db: shop\n      Command: Query\n         Time: 0\n        State: executing\n         Info: select * from orders where ref = %d and active = 1\n", 1000 + i }' "$m" >"${m%-meminfo}-processlist"
+    done
+}
+stale() {   # dir: a scan-heavy loop after a dump restore, ANALYZE at the 5th sample
+    cp -r "$tmp/ps84-idle" "$1"
+    set_status "$1" Handler_read_rnd_next '900000000 + 60000 * k'
+    set_status "$1" Innodb_rows_read '800000000 + 58000 * k'
+    set_status "$1" Handler_read_key '700000000 + 100 * k'
+    set_status "$1" Handler_read_next '600000000 + 50 * k'
+    set_status "$1" Com_lock_tables 400
+    set_status "$1" Com_drop_table 400
+    set_status "$1" Com_alter_table 810
+    set_status "$1" Com_analyze '(k < 5 ? 2 : 3)'
+    add_loop "$1"
+}
+stale "$tmp/st-off"; set_var "$tmp/st-off" innodb_stats_auto_recalc OFF
+st=$("$root/pt-stalk-suggest" --color never "$tmp/st-off" 2>&1)
+# a pattern may span a wrapped line: also try the text with lines joined
+shas() {
+    if printf '%s\n' "$st" | grep -qE "$2" || printf '%s\n' "$st" | sed 's/^ *//' | tr '\n' ' ' | tr -s ' ' | grep -qE "${2#^}"; then ok "$1"
+    else bad "$1" "no line matching: $2"; fi
+}
+shas "OFF with scans and a loop: likely cause at the top" '^Likely cause  \(confidence Medium\)$'
+if [[ $(printf '%s\n' "$st" | grep -nE '^(Likely cause|Memory budget)' | cut -d: -f2 | tr '\n' ' ') == "Likely cause  (confidence Medium) Memory budget " ]]; then ok "likely cause comes before the other sections"; else bad "likely cause comes before the other sections"; fi
+shas "setting suggested ON, High" '^  innodb_stats_auto_recalc +OFF +ON +CHANGE +High'
+shas "scan share" 'Handler_read_rnd_next 60\.0k rows/s, 99\.8% of row reads'
+shas "loop: thread, table, samples" 'thread 77 \(app@10\.0\.0\.9\) ran the same statement on shop\.orders with different values in 30 of 30 snapshots'
+shas "dump restore pattern" 'Looks like a mysqldump restore since startup: Com_lock_tables 400, Com_drop_table 400, Com_alter_table 810'
+shas "ANALYZE during the capture" 'ANALYZE TABLE ran during the capture, between 06:46:56 and 06:46:57 host time \(Com_analyze 2 -> 3\)'
+shas "fix names the table" 'ANALYZE NO_WRITE_TO_BINLOG TABLE shop\.orders;'
+shas "8.4 uses SET PERSIST" 'SET PERSIST innodb_stats_auto_recalc = ON;'
+shas "never stated as certain" '^  Not certain: pt-stalk records no EXPLAIN'
+
+stale "$tmp/st-on"
+st=$("$root/pt-stalk-suggest" --color never "$tmp/st-on" 2>&1)
+if printf '%s\n' "$st" | grep -q '^Likely cause'; then bad "ON: no likely-cause section"; else ok "ON: no likely-cause section"; fi
+shas "ON: kept" '^  innodb_stats_auto_recalc +ON +keep +OK +High'
+shas "ON: scans still reported, EXPLAIN first" 'Full table scans: .*EXPLAIN the statements first'
+shas "ON: loop still reported" '^  \* One connection in a loop: thread 77'
+
+cp -r "$tmp/ps84-idle" "$tmp/st-quiet"; set_var "$tmp/st-quiet" innodb_stats_auto_recalc OFF
+st=$("$root/pt-stalk-suggest" --color never "$tmp/st-quiet" 2>&1)
+shas "OFF without scans: still CHANGE High" '^  innodb_stats_auto_recalc +OFF +ON +CHANGE +High'
+if printf '%s\n' "$st" | grep -qE '^Likely cause|Full table scans'; then bad "OFF without scans: no likely cause, no scan finding"; else ok "OFF without scans: no likely cause, no scan finding"; fi
+shas "OFF: says ON does not repair old statistics" 'ON does not repair statistics that are already'
+
+cp -r "$tmp/ps84-idle" "$tmp/st-pfs"
+set_status "$tmp/st-pfs" Handler_read_rnd_next '900000000 + 300000 * k'
+st=$("$root/pt-stalk-suggest" --color never "$tmp/st-pfs" 2>&1)
+shas "scans outside InnoDB (performance_schema, temp tables) named as such" 'most scanned rows are not in InnoDB tables'
+
+echo "disk verdict"
+cp -r "$tmp/ps84-idle" "$tmp/dk-peak"; set_util "$tmp/dk-peak" dm-0 '(k == 10 ? 46.9 : 0.9)'
+eq "one busy second is not pressure" "$("$root/pt-stalk-suggest" --color never "$tmp/dk-peak" 2>&1 | grep -c 'Verdict  *The data disk is not the bottleneck: %util avg 2.5 (max 46.9)')" "1"
+cp -r "$tmp/ps84-idle" "$tmp/dk-busy"; set_util "$tmp/dk-busy" dm-0 '85'
+eq "sustained utilisation is pressure" "$("$root/pt-stalk-suggest" --color never "$tmp/dk-busy" 2>&1 | grep -c 'Verdict  *The data disk is under pressure (%util avg 85.0, at 80% or more in 100% of samples')" "1"
+cp -r "$tmp/ps84-idle" "$tmp/dk-mid"; set_util "$tmp/dk-mid" dm-0 '(k % 5 == 0 ? 70 : 5)'
+eq "busy at times" "$("$root/pt-stalk-suggest" --color never "$tmp/dk-mid" 2>&1 | grep -c 'Verdict  *The data disk is busy at times (%util max 70.0')" "1"
+
+echo "what stands out (ranked, any capture)"
+# the first entry under "What stands out", and whether a phrase is in the section
+so_first() { "$root/pt-stalk-suggest" --color never "$1" 2>&1 | sed -n '/^What stands out/,/^[A-Z]/p' | grep -m1 -E '^  (HIGH|MEDIUM|LOW|Nothing)' | sed 's/  (see .*//; s/\(window\.\).*/\1/; s/ *$//'; }
+so_has() { "$root/pt-stalk-suggest" --color never "$1" 2>&1 | sed -n '/^What stands out/,/^Memory budget/p' | tr '\n' ' ' | tr -s ' ' | grep -qE "$2"; }
+eq "idle 5.7: nothing stands out" "$(so_first "$tmp/ps57-idle")" "  Nothing stands out in this window."
+eq "idle 8.4: nothing stands out" "$(so_first "$tmp/ps84-idle")" "  Nothing stands out in this window."
+eq "lock scenario: row lock waits first" "$(so_first "$tmp/ps84-locks")" "  HIGH    Transactions wait for row locks"
+if so_has "$tmp/ps84-locks" 'HIGH A statement locks far more rows than it changes .* thread 18: 304\.1k rows locked, 0 modified'; then ok "lock scenario: the scanning locker"; else bad "lock scenario: the scanning locker"; fi
+if so_has "$tmp/ps84-locks" 'HIGH Sessions wait for a table-level lock'; then ok "lock scenario: metadata lock waits"; else bad "lock scenario: metadata lock waits"; fi
+if so_has "$tmp/ps84-locks" 'Checked and normal: the 295\.2k rows/s read by scans are not in InnoDB tables'; then ok "lock scenario: pt-stalk's data_locks scans not blamed"; else bad "lock scenario: pt-stalk's data_locks scans not blamed"; fi
+eq "busy 8.4: CPU saturation first" "$(so_first "$tmp/ps84")" "  HIGH    CPUs are saturated"
+if so_has "$tmp/ps84" 'MEDIUM The data disk is under pressure'; then ok "busy 8.4: disk pressure listed"; else bad "busy 8.4: disk pressure listed"; fi
+eq "old statistics first" "$(so_first "$tmp/st-off")" "  HIGH    Queries scan whole tables while statistics are never refreshed (innodb_stats_auto_recalc = OFF)"
+eq "setting ON: scans as an ordinary finding" "$(so_first "$tmp/st-on")" "  MEDIUM  Full table scans read 60.0k rows/s"
+eq "one busy disk second does not stand out" "$(so_first "$tmp/dk-peak")" "  Nothing stands out in this window."
 
 echo "processlist mode (--processlist --time)"
 # Thread 7 runs the same text twice (Time resets); thread 8 runs one long

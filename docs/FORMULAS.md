@@ -206,6 +206,28 @@ Low. When uptime is under one hour every CHANGE/REVIEW confidence drops a step
 ### Durability
 Shows `innodb_flush_log_at_trx_commit` / `sync_binlog`; INFO only.
 
+### innodb_stats_auto_recalc
+- Default ON in every series (`ha_innodb.cc:22018` 5.7, `:23224` 8.0,
+  `:23396` 8.4).
+- With persistent statistics, InnoDB queues a recalculation only when a row
+  changes and more than 10% of the table's rows changed since the last one
+  (`row_update_statistics_if_needed()`, `row0mysql.cc:1847` 5.7, `:1589` 8.0,
+  `:1592` 8.4), at most every 10 s per table (`MIN_RECALC_INTERVAL`,
+  `dict0stats_bg.cc:49` 5.7, `:51` 8.0, `:53` 8.4). A table that is only read
+  is never recalculated, so turning the setting ON does not repair statistics
+  that are already wrong: ANALYZE TABLE is needed once.
+- A table's `STATS_AUTO_RECALC` option overrides the global setting
+  (`dict_stats_auto_recalc_is_enabled()`, `dict0stats.ic:149` 5.7, `:133`
+  8.0/8.4).
+- With `innodb_stats_persistent = OFF` statistics are transient, recalculated
+  after `16 + rows/16` changes (`row0mysql.cc:1861` 5.7, `:1602` 8.0, `:1605`
+  8.4); the setting does not apply and is reported as INFO.
+- OFF with persistent statistics: CHANGE to ON, confidence High, whatever the
+  capture shows. 8.0 and 8.4: `SET PERSIST`; 5.7: `SET GLOBAL` plus my.cnf.
+- `ANALYZE TABLE` is refused with error 1290 while `super_read_only = ON`
+  (tested on 8.4), and is written to the binary log unless
+  `NO_WRITE_TO_BINLOG` (or `LOCAL`) is given.
+
 ### thread_cache_size
 - Autosized to `min(8 + max_connections / 100, 100)` when not set
   (`sql/mysqld.cc:3189` 5.7, `:5341` 8.0, `:6993` 8.4).
@@ -288,18 +310,76 @@ is still allocated.
 These sections describe what happened during the capture; they do not change
 configuration suggestions, but their findings are listed first.
 
+**What stands out.** Every check below reports into one list at the top of the
+report, highest impact first, with the section that has the details; what was
+checked and found normal is listed too, and a capture with nothing unusual
+says so. Thresholds are relative to the server and sit above pt-stalk's own
+load (measured on idle lab servers: about 1.2k-1.7k `Handler_read_rnd_next`/s,
+4 `Select_full_join`/s on 8.0/8.4 and 10/s on 5.7):
+
+| Entry | Medium | High |
+|---|---|---|
+| Old statistics (see Likely cause) | | `innodb_stats_auto_recalc = OFF` with table scans or a query loop |
+| Full table scans | scans (below) | |
+| Query loop | one connection, one statement shape, > 50% of snapshots, >= 3 runs | |
+| Row lock waits | >= 3 waiting at once or >= 1 wait/s | >= 10 waiting at once or >= 1 s per wait |
+| Statement locks far more rows than it changes | >= 10,000 locked and >= 100 x modified | the same while others wait |
+| Table-level lock waits | any session in a metadata/table/global read/commit lock wait | >= 5 at once or >= 10 s |
+| CPU | >= 75% busy | >= 90% busy, or run queue >= 2 x CPUs |
+| Data disk | under pressure (below) | the same with read latency >= 10 ms at >= 10 reads/s |
+| Swapping | swap-in >= 1 MiB/s (lower: Low) | |
+| Threads_running | max > 4 x CPUs | avg > 2 x CPUs |
+| Redo log | checkpoint age >= 87% (adaptive flushing) | >= 93% (sync flushing) |
+| Purge / latches / query cache | history list > 1M; > 10 semaphore waits | sessions in "Waiting for query cache lock" |
+
+**Table scans.** `Handler_read_rnd_next` >= 10,000 rows/s and over 90% of
+`rnd_next + read_key + read_next`, or >= 100,000 rows/s whatever the share; in
+both cases only when `Innodb_rows_read` is at least half of `rnd_next`.
+`rnd_next` also counts internal temporary tables and performance_schema
+tables (pt-stalk's own `data_locks` dump reads one row per lock); InnoDB's own
+counter shows whether the scanned rows are in InnoDB tables.
+
+**Likely cause: old statistics.** When `innodb_stats_auto_recalc = OFF` and
+table scans or a query loop are seen, a section right after "What stands out"
+gives the evidence, what to check (EXPLAIN: `type=ALL` with an index in
+`possible_keys` points to old statistics, none listed to a missing index;
+`mysql.innodb_table_stats`; `SHOW CREATE TABLE` for `STATS_AUTO_RECALC=0`), the
+fix now (`ANALYZE NO_WRITE_TO_BINLOG TABLE`) and the fix once (the setting,
+then ANALYZE of the schema). Confidence Medium and never stated as certain:
+pt-stalk records no EXPLAIN, table definition or statistics tables, and a
+missing index looks the same in these counters. Supporting evidence:
+- *Dump restore*: `Com_lock_tables` within 10% of `Com_drop_table` (at least
+  20) and `Com_alter_table` 1.6 to 2.4 times that, as mysqldump writes one
+  DROP, one LOCK TABLES and two ALTER ... KEYS per table. Worded "looks like";
+  other dump tools leave a different pattern.
+- *ANALYZE during the capture*: the sample where `Com_analyze` increases, and
+  the rates of table-scan rows, `Innodb_rows_read`, bytes sent and Questions
+  before and after; statement shapes that became much rarer (at least 3
+  snapshots and half of them before, at most half that share after) or much
+  more frequent. A comparison, not proof: other work can start at the same
+  moment.
+- *Slow log*: `Slow_queries` +0 with the slow log on means each run finished
+  under `long_query_time`, so the loop is not in the slow log.
+
 **Disk and I/O.** iostat's first block in each file is the average since boot
 and is skipped. iowait counts only idle CPU time with I/O pending, so on a
 saturated CPU it reads near 0 even when queries wait for disk; vmstat `b`
 (processes blocked on I/O) and the device's `r_await`, `aqu-sz` and `%util` are
-used instead. Verdict: under pressure when %util max >= 90, queue >= 8 or read
-latency >= 10 ms; busy from %util 60.
+used instead. Verdict for the datadir device: under pressure when %util
+averages 60 or more, is at 80 or more in at least 20% of samples, or reads
+take 10 ms or more (weighted by reads) at 10 reads/s or more; busy at times
+when %util reaches 60; otherwise not the bottleneck. One busy second is not
+pressure. When InnoDB reads under one page/s from disk
+(`Innodb_buffer_pool_reads`) the verdict says reads were served from memory.
 
 **Sessions and queries.** Sleeping, system, event-scheduler and pt-stalk's own
 sessions are left out. Statement shapes replace string and number literals
 with `?` and collapse value lists, so the same statement from many sessions
 groups together. Table names come from the SQL text (UPDATE, INTO, FROM,
-JOIN).
+JOIN). A query loop is one connection running one statement shape in more
+than half of the snapshots, in at least 3 separate runs (different text, or a
+start time that moves by more than 2 s); the long-running list misses it
+because no single run is long.
 
 **Transactions and locks.**
 - Sample times are the host's local time (the `TS` line); `trx_started`,

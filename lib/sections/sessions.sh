@@ -97,13 +97,22 @@ state_meaning() {
     esac
 }
 
-render_sessions_section() {
-    local -a pls
-    mapfile -t pls < <(sampled_files processlist)
-    ((${#pls[@]})) || return 0
+# $WORK/processlist.tsv for the captures in use, parsed once (rules read it
+# before the report is drawn). False when there is no processlist data.
+processlist_tsv() {
     local tsv=$WORK/processlist.tsv
-    parse_processlist "${pls[@]}" >"$tsv"
-    [[ -s $tsv ]] || return 0
+    if [[ ! -e $tsv ]]; then
+        local -a pls
+        mapfile -t pls < <(sampled_files processlist)
+        : >"$tsv"
+        ((${#pls[@]})) && parse_processlist "${pls[@]}" >"$tsv"
+    fi
+    [[ -s $tsv ]]
+}
+
+render_sessions_section() {
+    processlist_tsv || return 0
+    local tsv=$WORK/processlist.tsv
     section "Sessions and queries (processlist)"
 
     local samples; samples=$(awk -F'\t' 'END { print $1 + 0 }' "$tsv")
@@ -164,6 +173,16 @@ render_sessions_section() {
         printf '    %s(%s more sessions ran the same statements; at most 3 per statement shape are listed)%s\n' "$C_D" "$(awk -F'\t' '/^#more/ {print $2}' "$WORK/long.tsv")" "$C_0"
     fi
     ((n_long)) || echo "    none"
+
+    # ---- one connection running the same statement again and again
+    if ((${LOOP_FOUND:-0})); then
+        echo
+        printf '  %sSame statement in a loop%s (one connection, different values each time)\n' "$C_Y" "$C_0"
+        printf '    '; wrap 4 "$(loop_evidence). Seen from $LOOP_FIRST to ${LOOP_LAST#* } (host time)."
+        printf '    %s' "$C_C"; wrap 4 "${LOOP_SHAPE:0:400}"; printf '%s' "$C_0"
+        printf '    '; wrap 4 "Meaning: no single run is long, so the long-running list stays empty, but the application waits for all of them in a row. Make each run fast (EXPLAIN it) or fetch the rows in one statement."
+        local sl; sl=$(slow_log_note); [[ -n $sl ]] && { printf '    '; wrap 4 "$sl"; }
+    fi
 
     # ---- the same statement from many sessions: jobs and application patterns
     echo

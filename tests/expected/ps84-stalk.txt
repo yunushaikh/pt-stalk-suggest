@@ -24,7 +24,7 @@ Disk and I/O
   Data fsyncs        1185/s avg, 1445/s peak  (Innodb_data_fsyncs)
   Pending I/O (max)  reads 0, writes 1, fsyncs 2, redo fsyncs 2
 
-  Verdict            The data disk is under pressure (%util max 85.4, queue up to 145.8, read latency 0.21 ms): queries that read from disk wait for it.
+  Verdict            The data disk is under pressure (%util avg 74.2, at 80% or more in 33% of samples, read latency 0.21 ms at 166.0 reads/s): queries that read from disk wait for it.
 
   Files  <capture>-{iostat, vmstat, mpstat, df, mysqladmin} for capture 2026_10_17_06_47_56, 
          2026_10_17_06_48_08
@@ -58,6 +58,7 @@ Summary
   innodb_lru_scan_depth               1024           keep            OK      High  
   innodb_thread_concurrency           0              keep            OK      Medium
   durability (flush_log/sync_binlog)  1 / 1          keep            OK      High  
+  innodb_stats_auto_recalc            ON             keep            OK      High  
   thread_cache_size                   10             keep            OK      High  
   table_definition_cache              2000           keep            OK      High  
   innodb_open_files                   4000           keep            OK      High  
@@ -78,6 +79,7 @@ Details (evidence and formulas)
   [OK] innodb_lru_scan_depth   1024 -> keep   (confidence: High)
   [OK] innodb_thread_concurrency   0 -> keep   (confidence: Medium)
   [OK] durability (flush_log/sync_binlog)   1 / 1 -> keep   (confidence: High)
+  [OK] innodb_stats_auto_recalc   ON -> keep   (confidence: High)
   [OK] thread_cache_size   10 -> keep   (confidence: High)
   [OK] table_definition_cache   2000 -> keep   (confidence: High)
   [OK] innodb_open_files   4000 -> keep   (confidence: High)
@@ -86,10 +88,13 @@ Details (evidence and formulas)
   [OK] key_buffer_size   8M -> keep   (confidence: High)
 Other findings (not fixed by configuration)
 ----------------------------------------------------------------------------------------------------
-  * Joins without a usable index: Select_full_join 5.79/s. Find them in the slow log / 
-    performance_schema digests (SUM_SELECT_FULL_JOIN).
-  * Full table scans: Handler_read_rnd_next 1.5M rows/s, Select_scan 3481/s. Indexing these queries 
-    reduces buffer pool churn and CPU.
+  * Joins without a usable index: Select_full_join 5.79/s, of which pt-stalk's own queries make 
+    about 4/s. Find them in performance_schema statement digests (SUM_SELECT_FULL_JOIN) and EXPLAIN 
+    them: the index may exist and not be used.
+  * Full table scans: Handler_read_rnd_next 1.5M rows/s, 60.2% of row reads, Select_scan 3481/s; 
+    Innodb_rows_read 1.6M/s, so the scanned rows are in InnoDB tables. EXPLAIN the statements 
+    first: type=ALL with an index in possible_keys means the index exists and was not used (often 
+    old statistics); none listed means an index is missing.
 
 Caveats
 ----------------------------------------------------------------------------------------------------

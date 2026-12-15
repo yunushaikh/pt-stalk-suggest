@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Processlist mode:** `--processlist --time SECS` lists every statement that ran for at least SECS seconds, from the processlist samples only. One entry per thread and SQL text, at the longest time seen, with how many times the thread ran it, user, host, database, state, first and last seen, rows examined (Percona Server) and whether it was still running when the capture ended; then the entries grouped by statement shape. `--query-chars N` sets where long SQL is cut (default 1000, 0 = all). Options also accept `--opt=value`.
 
+- **What stands out:** a ranked list at the top of every report: row lock waits, statements locking far more rows than they change, table-level lock waits, table scans, a connection running one statement in a loop, CPU saturation, disk pressure, swapping, running-thread pile-ups, redo flushing, purge and latch waits. What was checked and found normal is listed too, and a quiet capture says nothing stands out. Thresholds are relative to the server and above pt-stalk's own load.
+- **Old InnoDB statistics:** `innodb_stats_auto_recalc = OFF` is reported as CHANGE to ON (High), explaining that ON does not repair statistics already wrong. With table scans or a query loop it becomes a "Likely cause" section (confidence Medium): evidence, EXPLAIN and `mysql.innodb_table_stats` checks, `ANALYZE NO_WRITE_TO_BINLOG TABLE` (refused while `super_read_only = ON`), and the setting per version.
+- **Query loop:** one connection running the same statement shape with different values in most snapshots, with its table, runs and transaction age, and a note when each run is too short for the slow log.
+- **Dump restore and ANALYZE evidence:** a mysqldump-like counter pattern since startup ("looks like"), and when `Com_analyze` rises during the capture, its time and the rates and statement shapes before and after.
+
+### Changed
+
+- **Disk verdict** needs sustained load: %util average, the share of samples at 80% or more, or slow reads while reads happen. One busy second no longer reports "under pressure". Read latency is weighted by reads, and the verdict says when reads were served from memory.
+- **Table scans** are reported from 10,000 rows/s when over 90% of row reads are scans (and still from 100,000 rows/s), only when `Innodb_rows_read` shows the rows are in InnoDB tables; scans of performance_schema or temporary tables (such as pt-stalk's own `data_locks` dump) are named as such. The advice is to check EXPLAIN first, as the index may exist and not be used.
+- **Joins without an index** are reported only above pt-stalk's own full joins (about 4/s on 8.0/8.4, 10/s on 5.7).
+
 ### Fixed
 
 - A statement with an empty State no longer shifts its SQL text into the state column in the long-running statements list.

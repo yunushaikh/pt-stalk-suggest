@@ -45,6 +45,57 @@ map_datadir_device() {
     fi
 }
 
+# Disk and run-queue assessment, shared by the Disk and I/O section and
+# "What stands out". Sets DISK_LEVEL (pressure | busy | ok | none),
+# DISK_VERDICT, DISK_UTIL_AVG/_MAX, DISK_RAWAIT, DISK_R_AVG, RUNQ_AVG.
+disk_assess() {
+    [[ -n ${DISK_LEVEL:-} ]] && return 0
+    DISK_LEVEL=none DISK_VERDICT="" DISK_EVIDENCE="" RUNQ_AVG=""
+    local -a ios vms
+    mapfile -t ios < <(sampled_files iostat)
+    mapfile -t vms < <(sampled_files vmstat)
+    map_datadir_device
+    if ((${#vms[@]})); then
+        read -r VM_B_AVG VM_B_MAX VM_WA_MAX RUNQ_AVG < <(awk '
+            FNR == 1 { rows = 0 }
+            /^ *r +b / { for (i = 1; i <= NF; i++) col[$i] = i; next }
+            !col["b"] || $1 !~ /^[0-9]+$/ { next }
+            { rows++; if (rows == 1) next; n++; sb += $col["b"]; sr += $col["r"]
+              if ($col["b"] > mb) mb = $col["b"]; if ($col["wa"] > mw) mw = $col["wa"] }
+            END { printf "%.1f %d %d %.1f\n", (n ? sb / n : 0), mb, mw, (n ? sr / n : 0) }' "${vms[@]}")
+    fi
+    ((${#ios[@]})) || return 0
+    # ---- verdict, in plain words. One busy second is not pressure: it takes
+    # sustained utilisation, or slow reads while reads are actually happening.
+    local util_max util_avg util_hi r_await r_avg aq_max
+    read -r util_max util_avg util_hi r_await r_avg aq_max < <(awk -v want="${DATA_IOSTAT_DEV:-${HOST[disk]:-}}" '
+        FNR == 1 { blk = 0 }
+        /^Device/ { blk++; delete col; for (i = 1; i <= NF; i++) col[$i] = i
+                    ra = ("r_await" in col) ? col["r_await"] : col["await"]; aq = ("aqu-sz" in col) ? col["aqu-sz"] : col["avgqu-sz"]; next }
+        blk < 2 || $1 != want { next }
+        {
+            n++; u = $col["%util"]; su += u; if (u > um) um = u; if (u >= 80) hi++
+            r = $col["r/s"]; sr += r; if (r > 0) { nr++; sw += $ra * r; wr += r }
+            if ($aq > q) q = $aq
+        }
+        END { printf "%.1f %.1f %.0f %.2f %.1f %.1f\n", um, (n ? su / n : 0), (n ? 100 * hi / n : 0), (wr ? sw / wr : 0), (n ? sr / n : 0), q }' "${ios[@]}")
+    local inno_r
+    inno_r=$(sn Innodb_buffer_pool_reads win)
+    DISK_UTIL_AVG=$util_avg DISK_UTIL_MAX=$util_max DISK_RAWAIT=$r_await DISK_R_AVG=$r_avg
+    if is "$util_avg >= 60 || $util_hi >= 20 || ($r_await >= 10 && $r_avg >= 10)"; then
+        DISK_LEVEL=pressure
+        DISK_EVIDENCE="%util avg $util_avg, at 80% or more in $util_hi% of samples; read latency $r_await ms at $r_avg reads/s"
+        DISK_VERDICT="The data disk is under pressure (%util avg $util_avg, at 80% or more in $util_hi% of samples, read latency $r_await ms at $r_avg reads/s): queries that read from disk wait for it."
+    elif is "$util_max >= 60"; then
+        DISK_LEVEL=busy
+        DISK_VERDICT="The data disk is busy at times (%util max $util_max, avg $util_avg) but not for long, and reads take $r_await ms."
+    else
+        DISK_LEVEL=ok
+        DISK_VERDICT="The data disk is not the bottleneck: %util avg $util_avg (max $util_max), read latency $r_await ms."
+    fi
+    has_stat Innodb_buffer_pool_reads && is "$inno_r < 1" && DISK_VERDICT+=" InnoDB read $(human_num "$inno_r") pages/s from disk (Innodb_buffer_pool_reads): reads were served from memory."
+}
+
 render_disk_section() {
     local -a ios vms mps
     mapfile -t ios < <(sampled_files iostat)
@@ -52,7 +103,7 @@ render_disk_section() {
     mapfile -t mps < <(sampled_files mpstat)
     ((${#ios[@]} + ${#vms[@]} + ${#mps[@]})) || return 0
     section "Disk and I/O"
-    map_datadir_device
+    disk_assess
 
     # ---- where the data lives
     local where="datadir ${VARS[datadir]:-?} is on ${HOST[data_mount]:-?} (${DATA_DEV:-?})"
@@ -112,13 +163,7 @@ render_disk_section() {
         kv "CPU iowait" "avg $iow_avg%, max $iow_max% (mpstat, all CPUs)"
     fi
     if ((${#vms[@]})); then
-        read -r b_avg b_max wa_max r_avg < <(awk '
-            FNR == 1 { rows = 0 }
-            /^ *r +b / { for (i = 1; i <= NF; i++) col[$i] = i; next }
-            !col["b"] || $1 !~ /^[0-9]+$/ { next }
-            { rows++; if (rows == 1) next; n++; sb += $col["b"]; sr += $col["r"]
-              if ($col["b"] > mb) mb = $col["b"]; if ($col["wa"] > mw) mw = $col["wa"] }
-            END { printf "%.1f %d %d %.1f\n", (n ? sb / n : 0), mb, mw, (n ? sr / n : 0) }' "${vms[@]}")
+        b_avg=$VM_B_AVG b_max=$VM_B_MAX wa_max=$VM_WA_MAX r_avg=$RUNQ_AVG
         kv "Blocked on I/O" "vmstat b: avg $b_avg, max $b_max processes (wa max $wa_max%)"
         ((cpus)) && kv "Run queue" "vmstat r: avg $r_avg on $cpus CPUs ($(calc "$r_avg / $cpus" | cut -c1-4) per CPU)"
     fi
@@ -148,25 +193,10 @@ render_disk_section() {
     pend="reads $(sn Innodb_data_pending_reads max), writes $(sn Innodb_data_pending_writes max), fsyncs $(sn Innodb_data_pending_fsyncs max), redo fsyncs $(sn Innodb_os_log_pending_fsyncs max)"
     kv "Pending I/O (max)" "$pend"
 
-    # ---- verdict, in plain words
-    local util_max aq_max r_await
-    read -r util_max aq_max r_await < <(awk -v want="${DATA_IOSTAT_DEV:-${HOST[disk]:-}}" '
-        FNR == 1 { blk = 0 }
-        /^Device/ { blk++; delete col; for (i = 1; i <= NF; i++) col[$i] = i
-                    ra = ("r_await" in col) ? col["r_await"] : col["await"]; aq = ("aqu-sz" in col) ? col["aqu-sz"] : col["avgqu-sz"]; next }
-        blk < 2 || $1 != want { next }
-        { n++; s += $ra; if ($col["%util"] > u) u = $col["%util"]; if ($aq > q) q = $aq }
-        END { printf "%.1f %.1f %.2f\n", u, q, (n ? s / n : 0) }' "${ios[@]}")
-    local verdict
-    if is "$util_max >= 90 || $aq_max >= 8 || $r_await >= 10"; then
-        verdict="The data disk is under pressure (%util max $util_max, queue up to $aq_max, read latency $r_await ms): queries that read from disk wait for it."
-    elif is "$util_max >= 60"; then
-        verdict="The data disk is busy at times (%util max $util_max) but latency stays at $r_await ms for reads."
-    else
-        verdict="The data disk is not the bottleneck: %util max $util_max, read latency $r_await ms, queue up to $aq_max."
+    if [[ -n $DISK_VERDICT ]]; then
+        echo
+        kv "Verdict" "$DISK_VERDICT"
     fi
-    echo
-    kv "Verdict" "$verdict"
     is "$busy >= 90" && kv "" "CPU, not disk, is the limit in this window ($busy% busy)."
 
     # ---- other summaries collected with the capture, with their own times
