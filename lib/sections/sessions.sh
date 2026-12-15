@@ -23,18 +23,22 @@ AWK_FINGERPRINT='
     }'
 
 # Flatten every processlist sample into one TSV row per session:
-#   sample  id  user  host  db  command  time  state  info
+#   1 sample  2 id  3 user  4 host  5 db  6 command  7 time  8 state  9 info
+#   10 sample epoch  11 sample local time  12 Time_ms  13 Rows_examined
+#   14 Rows_sent  15 file
+# Time_ms and Rows_* exist only in Percona Server (empty otherwise).
 # The Info field (the SQL) can span many lines; it is joined into one line.
 parse_processlist() {
     awk '
         function flush() {
             if (id != "") {
                 gsub(/[\t\r]/, " ", info); gsub(/  +/, " ", info); sub(/^ /, "", info); sub(/ $/, "", info)
-                printf "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sample, id, user, host, db, cmd, t, state, info
+                printf "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sample, id, user, host, db, cmd, t, state, info, ts, tl, tms, rex, rsn, FILENAME
             }
-            id = ""; user = ""; host = ""; db = ""; cmd = ""; t = ""; state = ""; info = ""; ininfo = 0
+            id = ""; user = ""; host = ""; db = ""; cmd = ""; t = ""; state = ""; info = ""; tms = ""; rex = ""; rsn = ""; ininfo = 0
         }
-        /^TS / { flush(); sample++; next }
+        FNR == 1 { flush(); ts = ""; tl = "" }
+        /^TS / { flush(); sample++; ts = $2; sub(/\..*/, "", ts); tl = $3 " " $4; next }
         /^\*+ [0-9]+\. row \*+$/ { flush(); next }
         match($0, /^ *(Id|User|Host|db|Command|Time|State|Info|Time_ms|Rows_sent|Rows_examined): /) {
             key = $0; sub(/^ */, "", key); sub(/:.*/, "", key)
@@ -48,6 +52,9 @@ parse_processlist() {
             else if (key == "Time") t = val
             else if (key == "State") state = val
             else if (key == "Info") { info = val; ininfo = 1 }
+            else if (key == "Time_ms") tms = val
+            else if (key == "Rows_examined") rex = val
+            else if (key == "Rows_sent") rsn = val
             next
         }
         ininfo { info = info " " $0 }
@@ -143,14 +150,14 @@ render_sessions_section() {
     printf '  %sLong-running statements%s (running %ss or longer; one entry per session, at its longest)\n' "$C_B" "$C_0" "$LONG_QUERY_SECS"
     local n_long=0 id user host db t state info
     awk -F'\t' -v min="$LONG_QUERY_SECS" "$ACTIVE_FILTER$AWK_FINGERPRINT"'
-        active() && $7 + 0 >= min { if ($7 + 0 > best[$2]) { best[$2] = $7 + 0; row[$2] = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $7 "\t" $8 "\t" $9; fp[$2] = fingerprint($9) } }
+        active() && $7 + 0 >= min { if ($7 + 0 > best[$2]) { best[$2] = $7 + 0; row[$2] = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $7 "\t" ($8 == "" ? "-" : $8) "\t" $9; fp[$2] = fingerprint($9) } }
         END { for (i in row) print fp[i] "\t" row[i] }' "$tsv" | sort -t$'\t' -k6,6nr |
         awk -F'\t' '{ if (++shape[$1] <= 3 && shown < 12) { shown++; sub(/^[^\t]*\t/, ""); print } else hidden++ }
             END { if (hidden) printf "#more\t%d\n", hidden }' >"$WORK/long.tsv"
     while IFS=$'\t' read -r id user host db t state info; do
         [[ $id == "#more" ]] && continue
         n_long=$((n_long + 1))
-        printf '    %s%5ss%s  id %s  %s@%s  db %s  state: %s\n' "$C_B" "$t" "$C_0" "$id" "$user" "$host" "$db" "${state:-none}"
+        printf '    %s%5ss%s  id %s  %s@%s  db %s  state: %s\n' "$C_B" "$t" "$C_0" "$id" "$user" "$host" "$db" "$( [[ $state == - ]] && echo none || echo "$state")"
         printf '           '; wrap 11 "${info:0:400}$( ((${#info} > 400)) && echo ' ...')"
     done <"$WORK/long.tsv"
     if grep -q '^#more' "$WORK/long.tsv"; then

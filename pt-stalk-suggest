@@ -42,6 +42,15 @@ Options:
   -a, --all              also show the evidence for parameters that are OK
   -r, --os-reserve SIZE  memory to keep for the OS (default 10% of RAM, 1G..8G), e.g. 4G
   -l, --long-query SECS  list statements and transactions running this long (default 10)
+
+Processlist mode (reads only the *-processlist files):
+      --processlist      list every distinct statement that ran for --time
+                         seconds or longer: one entry per thread and SQL text,
+                         at the longest time it was seen running
+      --time SECS        threshold for --processlist (default 10); same as -l
+      --query-chars N    cut long SQL text after N characters (default 1000, 0 = all)
+
+Other:
       --color WHEN       auto (default), always, never
       --keep-work DIR    keep intermediate files in DIR, including a pt-mext -r style
                          table per capture (<prefix>.mext)
@@ -53,9 +62,23 @@ Requires: bash 4+, awk, coreutils. No MySQL connection is made.
 EOF
 }
 
-OPT_PREFIX="" SHOW_OK=0 OPT_OS_RESERVE="" USE_COLOR=auto KEEP_WORK="" VERBOSE=0 DIR=""
+OPT_PREFIX="" SHOW_OK=0 OPT_OS_RESERVE="" USE_COLOR=auto KEEP_WORK="" VERBOSE=0 DIR="" PL_MODE=0
+# Accept "--opt=value" and "--opt = value" as well as "--opt value"
+args=()
 while (($#)); do
     case $1 in
+        --*=*) args+=("${1%%=*}" "${1#*=}") ;;
+        =) ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+set -- ${args[@]+"${args[@]}"}
+while (($#)); do
+    case $1 in
+        --processlist) PL_MODE=1 ;;
+        --time) LONG_QUERY_SECS=${2:?}; [[ $LONG_QUERY_SECS =~ ^[0-9]+$ ]] || die "--time needs whole seconds"; shift ;;
+        --query-chars) PL_QUERY_CHARS=${2:?}; [[ $PL_QUERY_CHARS =~ ^[0-9]+$ ]] || die "--query-chars needs a number"; shift ;;
         -p|--prefix) OPT_PREFIX=${2:?}; shift ;;
         -a|--all) SHOW_OK=1 ;;
         -r|--os-reserve) OPT_OS_RESERVE=${2:?}; shift ;;
@@ -79,6 +102,11 @@ if [[ -n $KEEP_WORK ]]; then
 else
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/pt-stalk-suggest.XXXXXX") || die "mktemp failed"
     trap 'rm -rf "$WORK"' EXIT
+fi
+
+if ((PL_MODE)); then
+    render_processlist_report "$DIR" "$OPT_PREFIX" "${LONG_QUERY_SECS:-10}"
+    exit 0
 fi
 
 collect_all "$DIR" "$OPT_PREFIX" "$WORK"

@@ -12,6 +12,7 @@ confidence level. No connection to MySQL is made.
 ./pt-stalk-suggest /path/to/pt-stalk/dir
 ./pt-stalk-suggest --all /path/to/pt-stalk/dir          # also show evidence for OK parameters
 ./pt-stalk-suggest -p 2026_10_13_12_39_26 /path/to/dir  # one capture only
+./pt-stalk-suggest --processlist --time 30 /path/to/dir # only the statements that ran 30 s or longer
 ```
 
 Requires bash 4.2+, awk (gawk or mawk) and GNU coreutils (Linux). Percona
@@ -159,6 +160,7 @@ Transactions and locks
 | Caches | `thread_cache_size`, `table_open_cache`, `table_definition_cache`, `open_files_limit`, `innodb_open_files`, `max_prepared_stmt_count` |
 | Buffers | temp tables (`tmp_table_size`, `max_heap_table_size`), `sort_buffer_size`, `binlog_cache_size`, `key_buffer_size`, query cache (5.7) |
 | Disk and I/O | per-device iostat (IOPS, latency, queue, %util) with the datadir device marked, iowait and blocked processes, run queue, InnoDB read/write/flush/redo/fsync rates, a verdict |
+| Processlist mode | `--processlist --time SECS`: every statement that ran that long, one entry per thread and SQL text at its longest time, how many times the thread ran it, rows examined, whether it was still running when the capture ended; then the same list grouped by statement shape |
 | Sessions and queries | from the processlist: what sessions were doing (explained), table-level lock waits, long-running statements, the same statement from many sessions (jobs), busiest tables, clients |
 | Transactions and locks | oldest transactions, statements that lock far more rows than they change (missing index), what waiters wait for, metadata locks, who blocks whom, latest deadlock, latch waits, lock-wait timeouts |
 | Findings | the incident's likely causes first, then joins without indexes, full scans, history list length, swapping, aborted clients, thread pile-ups |

@@ -37,7 +37,9 @@ eq "epoch() without mktime (mawk)" "$(awk "$AWK_EPOCH"' BEGIN { print epoch("202
 eq "epoch() across a leap day" "$(awk "$AWK_EPOCH"' BEGIN { print epoch("2028-03-01 00:00:00") - epoch("2028-02-28 00:00:00") }')" "172800"
 eq "statement shape" "$(printf '%s\n' "update t set s='x', n=42 where id IN (1,2,3) and k='a''b' and v2=7" | awk "$AWK_FINGERPRINT"' { print fingerprint($0) }')" "update t set s=?, n=? where id IN (?+) and k=? and v2=?"
 printf 'TS 1 2026-10-24 09:05:35\n*************************** 1. row ***************************\n           Id: 7\n         User: app\n         Host: 10.0.0.5:51234\n           db: shop\n      Command: Query\n         Time: 19\n        State: Searching rows for update\n         Info: update orders\n                set status=1\n                where ref=5\n' >"$tmp/pl"
-eq "processlist row, multi-line SQL joined" "$(parse_processlist "$tmp/pl" | tr '\t' '|')" "1|7|app|10.0.0.5|shop|Query|19|Searching rows for update|update orders set status=1 where ref=5"
+eq "processlist row, multi-line SQL joined" "$(parse_processlist "$tmp/pl" | cut -f1-9 | tr '\t' '|')" "1|7|app|10.0.0.5|shop|Query|19|Searching rows for update|update orders set status=1 where ref=5"
+printf '      Time_ms: 19250\n    Rows_sent: 0\nRows_examined: 1200\n' >>"$tmp/pl"
+eq "processlist row, sample time and Percona columns" "$(parse_processlist "$tmp/pl" | cut -f10-15 | tr '\t' '|')" "1|2026-10-24 09:05:35|19250|1200|0|$tmp/pl"
 
 echo "mysqladmin parser"
 # Three complete samples, one second apart, and a fourth cut short (as when
@@ -131,6 +133,45 @@ has "metadata lock: SELECT queued behind the ALTER" 'waits +thread 60 .*select \
 has "processlist metadata-lock state" 'Waiting for table metadata lock'
 has "deadlock time placed relative to the capture" 'Latest deadlock +2026-10-24 03:35:30 \(5 s before the first capture\) on `lab`.`acct`'
 has "waits on PRIMARY explained" 'Waits on index PRIMARY'
+
+echo "processlist mode (--processlist --time)"
+# Thread 7 runs the same text twice (Time resets); thread 8 runs one long
+# UPDATE that spans both captures; thread 9 is too short; the sleeping
+# session, pt-stalk's own query and pt-mysql-summary's untimed snapshot are
+# left out.
+pl_row() {   # id user command time state info [rows_examined]
+    printf '*************************** 1. row ***************************\n           Id: %s\n         User: %s\n         Host: 10.0.0.5:4000\n           db: shop\n      Command: %s\n         Time: %s\n        State: %s\n         Info: %s\n' "${@:1:6}"
+    [[ -n ${7:-} ]] && printf 'Rows_examined: %s\n' "$7"
+    return 0
+}
+mkdir -p "$tmp/plmode/samples"
+{
+    for i in 0 1 2 3; do
+        printf 'TS %d.01 2026-01-01 00:00:%02d\n' $((1000 + i)) "$i"
+        pl_row 7 app Query $((i < 2 ? 11 + i : i - 2)) "User sleep" "select sleep(30)"
+        pl_row 8 app Query $((20 + i)) "Searching rows for update" "update t set a=1 where id=5" $((1000 * (i + 1)))
+        pl_row 9 app Query 3 updating "update t set a=1 where id=6"
+        pl_row 10 app Sleep 100 "" NULL
+        pl_row 11 root Query 50 executing "SHOW ENGINE INNODB STATUS"
+    done
+} >"$tmp/plmode/2026_01_01_00_00_00-processlist"
+{ printf 'TS 1010.01 2026-01-01 00:00:10\n'; pl_row 8 app Query 30 "Searching rows for update" "update t set a=1 where id=5" 9000; } >"$tmp/plmode/2026_01_01_00_00_10-processlist"
+pl_row 12 app Query 500 executing "select 1" >"$tmp/plmode/samples/mysql-processlist"
+pl=$("$root/pt-stalk-suggest" --color never --processlist --time 10 "$tmp/plmode" 2>&1)
+phas() { if printf '%s\n' "$pl" | grep -qE "$2"; then ok "$1"; else bad "$1" "no line matching: $2"$'\n'"$pl"; fi; }
+phas "two entries" '^Statements \(2\)$'
+phas "longest first, one run across both captures" '^ +1\. 30 s  thread 8  app@10\.0\.0\.5  db shop  Query, state: Searching rows for update$'
+phas "run spans captures, rows examined at the longest, still running" 'seen 2026-01-01 00:00:00 \.\. 00:00:10 in 5 snapshots; rows examined 9000; still running when'
+phas "same thread and text: runs counted, longest kept" '^ +2\. 12 s  thread 7 '
+phas "runs counted" 'this thread ran it 2 times, the longest'
+phas "untimed snapshot skipped" '^  Skipped +samples/mysql-processlist'
+if printf '%s\n' "$pl" | grep -qE 'thread (9|10|11|12) '; then bad "short, sleeping and pt-stalk sessions left out" "$pl"; else ok "short, sleeping and pt-stalk sessions left out"; fi
+eq "--time=10 works like --time 10" "$("$root/pt-stalk-suggest" --color never --processlist --time=10 "$tmp/plmode" 2>&1)" "$pl"
+eq "--time = 10 works like --time 10" "$("$root/pt-stalk-suggest" --color never --processlist --time = 10 "$tmp/plmode" 2>&1)" "$pl"
+phas "SQL text shown when Time_ms is missing (community MySQL)" '^ +update t set a=1 where id=5$'
+phas "both captures read" '^  Files +2: '
+eq "--prefix picks one capture" "$("$root/pt-stalk-suggest" --color never --processlist --time 10 -p 2026_01_01_00_00_10 "$tmp/plmode" 2>&1 | grep -c '^ *[0-9]*\. ')" "1"
+eq "no match prints none" "$("$root/pt-stalk-suggest" --color never --processlist --time 100 "$tmp/plmode" 2>&1 | grep -c 'No statement ran for 100 s')" "1"
 
 echo "documentation sample"
 # docs/example-output.txt (shown in the README) must be what the tool prints
